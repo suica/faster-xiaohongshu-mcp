@@ -1,4 +1,4 @@
-# xiaohongshu-mcp
+# faster-xiaohongshu-mcp
 
 <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
 [![All Contributors](https://img.shields.io/badge/all_contributors-45-orange.svg?style=flat-square)](#contributors-)
@@ -8,11 +8,19 @@
 [![爱心汇聚](https://img.shields.io/badge/爱心汇聚-CNY%201624.21-blue?style=flat-square)](./DONATIONS.md)
 [![Docker Pulls](https://img.shields.io/docker/pulls/xpzouying/xiaohongshu-mcp?style=flat-square&logo=docker)](https://hub.docker.com/r/xpzouying/xiaohongshu-mcp)
 
-MCP for 小红书 / xiaohongshu.com。让你的 AI 助手直接访问小红书数据。
+MCP for 小红书 / xiaohongshu.com。本仓库（`suica/faster-xiaohongshu-mcp`）是 `xpzouying/xiaohongshu-mcp` 的性能优化 fork，重点解决首页刷新延迟问题。
 
-### ⚡ Fork 新增特性：首页亚秒级刷新（Warm Feeds）
+### ⚡ 新增特性：首页亚秒级刷新（Warm Feeds）
 
-本 fork 基于 `xpzouying/xiaohongshu-mcp` 新增了**常驻预热浏览器首页刷新**能力，消除原版 `list_feeds` 每次调用冷启 Chromium + 整页加载导致的 5–8 秒延迟。
+新增**常驻预热浏览器首页刷新**能力，消除原版 `list_feeds` 每次调用冷启 Chromium + 整页加载导致的 5–8 秒延迟。
+
+#### 实测提速对比（macOS arm64，同账号同国内网络）
+| 路径 | 单次本机耗时 | 相对原版提速 | 说明 |
+| --- | --- | --- | --- |
+| 原版冷启动（`mode=cold`） | 5.5–6.2 s（偶发 7–8 s） | 1× | 每次新启 Chromium + 整页渲染 |
+| `mode=fast`（常规游标命中，约 75%） | **230–430 ms** | **~14–24×**（耗时降 93–96%） | 复用常驻页与后端游标池，客户端开销 ~30 ms |
+| `mode=fast`（后端补候选池周期） | 1.3–1.8 s | **~3.2–4.2×** | 每 3–4 次触发一次小红书服务端补池 |
+| `mode=top`（顶部全量重排） | 1.5–1.8 s | **~3.3–3.7×** | 跳过冷启，几乎全为小红书服务端 TTFB |
 
 #### 功能说明
 - **CLI 开关**：`-warm-feeds`（默认 `true`；设为 `-warm-feeds=false` 可恢复上游每次冷启行为）。若启动时本地已有 `cookies.json`，服务会在后台自动完成一次预热。
