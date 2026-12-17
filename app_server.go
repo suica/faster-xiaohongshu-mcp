@@ -44,6 +44,11 @@ func (s *AppServer) Start(port string) error {
 		Handler: s.router,
 	}
 
+	// 若已有本地登录态且启用 -warm-feeds，后台异步预热常驻浏览器
+	if s.xiaohongshuService != nil {
+		s.xiaohongshuService.PrewarmFeeds()
+	}
+
 	// 启动服务器的 goroutine
 	go func() {
 		logrus.Infof("启动 HTTP 服务器: %s", port)
@@ -67,6 +72,10 @@ func (s *AppServer) Start(port string) error {
 		logrus.Warnf("等待连接关闭超时，强制退出: %v", err)
 	} else {
 		logrus.Infof("服务器已优雅关闭")
+	}
+
+	if s.xiaohongshuService != nil {
+		s.xiaohongshuService.Close()
 	}
 
 	return nil

@@ -10,6 +10,8 @@ import (
 var (
 	useHeadless = true
 
+	warmFeeds = true
+
 	fingerprintSeed = 0
 
 	proxy = ""
@@ -22,6 +24,16 @@ func InitHeadless(h bool) {
 // IsHeadless 是否无头模式。
 func IsHeadless() bool {
 	return useHeadless
+}
+
+// InitWarmFeeds 设置是否启用常驻预热浏览器加速首页 list_feeds。
+func InitWarmFeeds(enabled bool) {
+	warmFeeds = enabled
+}
+
+// WarmFeeds 返回是否启用常驻预热浏览器。
+func WarmFeeds() bool {
+	return warmFeeds
 }
 
 func SetFingerprintSeed(s int) {

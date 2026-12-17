@@ -15,11 +15,13 @@ var version = "dev"
 
 func main() {
 	var (
-		headless bool
-		port     string
-		token    string
+		headless  bool
+		warmFeeds bool
+		port      string
+		token     string
 	)
 	flag.BoolVar(&headless, "headless", true, "是否无头模式")
+	flag.BoolVar(&warmFeeds, "warm-feeds", true, "启用常驻预热浏览器加速首页 list_feeds 刷新")
 	flag.StringVar(&port, "port", ":18060", "端口")
 	flag.StringVar(&token, "token", "", "鉴权 Token，留空则读取 AUTH_TOKEN")
 	flag.Parse()
@@ -37,6 +39,7 @@ func main() {
 	logrus.Infof("using browser binary: %s", binPath)
 
 	configs.InitHeadless(headless)
+	configs.InitWarmFeeds(warmFeeds)
 	// 入口层解析出 seed 和代理，经 configs 透传给浏览器工厂。
 	// seed 取值：环境变量 > 会话文件 > 新生成并写回，保证同一账号每次启动一致。
 	configs.SetFingerprintSeed(configs.ResolveFingerprintSeed(

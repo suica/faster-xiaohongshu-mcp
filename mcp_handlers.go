@@ -273,10 +273,10 @@ func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]inte
 }
 
 // handleListFeeds 处理获取Feeds列表
-func (s *AppServer) handleListFeeds(ctx context.Context) *MCPToolResult {
-	logrus.Info("MCP: 获取Feeds列表")
+func (s *AppServer) handleListFeeds(ctx context.Context, args ListFeedsArgs) *MCPToolResult {
+	logrus.Infof("MCP: 获取Feeds列表 mode=%q", args.Mode)
 
-	result, err := s.xiaohongshuService.ListFeeds(ctx)
+	result, err := s.xiaohongshuService.ListFeedsWithMode(ctx, args.Mode)
 	if err != nil {
 		return &MCPToolResult{
 			Content: []MCPContent{{

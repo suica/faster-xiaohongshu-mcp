@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -20,12 +21,42 @@ import (
 
 // XiaohongshuService 小红书业务服务
 type XiaohongshuService struct {
-	logins loginSessions
+	logins    loginSessions
+	warmFeeds *warmFeedsRunner
 }
 
 // NewXiaohongshuService 创建小红书服务实例
 func NewXiaohongshuService() *XiaohongshuService {
-	return &XiaohongshuService{}
+	return &XiaohongshuService{
+		warmFeeds: newWarmFeedsRunner(),
+	}
+}
+
+// Close 释放服务持有的常驻浏览器资源。
+func (s *XiaohongshuService) Close() {
+	if s.warmFeeds != nil {
+		s.warmFeeds.Close()
+	}
+}
+
+// PrewarmFeeds 在已存在本地 cookies 且启用 -warm-feeds 时，于后台异步预热常驻浏览器，
+// 避免首个 list_feeds 请求承担冷启动耗时；预热失败仅记 warn，不阻塞服务启动。
+func (s *XiaohongshuService) PrewarmFeeds() {
+	if !configs.WarmFeeds() || s.warmFeeds == nil {
+		return
+	}
+	cookieLoader := cookies.NewLoadCookie(cookies.GetCookiesFilePath())
+	data, err := cookieLoader.LoadCookies()
+	if err != nil || len(data) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		if err := s.warmFeeds.WarmUp(ctx); err != nil {
+			logrus.Warnf("启动后台预热常驻首页失败（将在首次请求时重试）: %v", err)
+		}
+	}()
 }
 
 // PublishRequest 发布请求
@@ -88,8 +119,10 @@ type PublishVideoResponse struct {
 
 // FeedsListResponse Feeds列表响应
 type FeedsListResponse struct {
-	Feeds []xiaohongshu.Feed `json:"feeds"`
-	Count int                `json:"count"`
+	Feeds     []xiaohongshu.Feed `json:"feeds"`
+	Count     int                `json:"count"`
+	Mode      string             `json:"mode,omitempty"`
+	ElapsedMs int64              `json:"elapsed_ms,omitempty"`
 }
 
 // UserProfileResponse 用户主页响应
@@ -101,6 +134,9 @@ type UserProfileResponse struct {
 
 // DeleteCookies 删除 cookies 文件，用于登录重置
 func (s *XiaohongshuService) DeleteCookies(ctx context.Context) error {
+	if s.warmFeeds != nil {
+		s.warmFeeds.Invalidate()
+	}
 	cookiePath := cookies.GetCookiesFilePath()
 	cookieLoader := cookies.NewLoadCookie(cookiePath)
 	return cookieLoader.DeleteCookies()
@@ -195,6 +231,9 @@ func (s *XiaohongshuService) waitScanInBackground(
 			if err := saveCookies(page); err != nil {
 				logrus.Errorf("扫码成功但保存 cookies 失败，会话 #%d: %v", seq, err)
 				return
+			}
+			if s.warmFeeds != nil {
+				s.warmFeeds.Invalidate()
 			}
 			logrus.Infof("扫码登录成功，cookies 已保存，会话 #%d", seq)
 			return
@@ -372,8 +411,64 @@ func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongs
 	return action.PublishVideo(ctx, content)
 }
 
-// ListFeeds 获取Feeds列表
+// ListFeeds 获取Feeds列表（默认模式由 -warm-feeds 开关决定）
 func (s *XiaohongshuService) ListFeeds(ctx context.Context) (*FeedsListResponse, error) {
+	return s.ListFeedsWithMode(ctx, "")
+}
+
+// ListFeedsWithMode 按指定模式获取首页 Feeds 列表：
+//   - fast: 常驻预热浏览器 + 屏蔽媒体 CDN + 原生 Pinia cursor 刷新（通常 200-600ms）
+//   - top:  常驻预热浏览器顶部全量重排（跳过冷启动，约 1.2-1.7s）
+//   - cold: 每次冷启浏览器整页加载（上游原行为）
+func (s *XiaohongshuService) ListFeedsWithMode(ctx context.Context, requestedMode string) (*FeedsListResponse, error) {
+	mode, err := resolveFeedMode(requestedMode, configs.WarmFeeds())
+	if err != nil {
+		return nil, err
+	}
+
+	start := time.Now()
+	if mode == feedModeFast || mode == feedModeTop {
+		if s.warmFeeds == nil {
+			s.warmFeeds = newWarmFeedsRunner()
+		}
+		feeds, warmErr := s.warmFeeds.Fetch(ctx, mode)
+		if warmErr == nil {
+			return &FeedsListResponse{
+				Feeds:     feeds,
+				Count:     len(feeds),
+				Mode:      mode,
+				ElapsedMs: time.Since(start).Milliseconds(),
+			}, nil
+		}
+		if errors.Is(warmErr, errWarmFeedRiskOrAuth) {
+			return nil, warmErr
+		}
+		logrus.Warnf("常驻首页刷新(%s)失败，自动降级为冷启动模式: %v", mode, warmErr)
+		feeds, coldErr := s.listFeedsCold(ctx)
+		if coldErr != nil {
+			return nil, coldErr
+		}
+		return &FeedsListResponse{
+			Feeds:     feeds,
+			Count:     len(feeds),
+			Mode:      "cold_fallback",
+			ElapsedMs: time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	feeds, err := s.listFeedsCold(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &FeedsListResponse{
+		Feeds:     feeds,
+		Count:     len(feeds),
+		Mode:      feedModeCold,
+		ElapsedMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (s *XiaohongshuService) listFeedsCold(ctx context.Context) ([]xiaohongshu.Feed, error) {
 	b := newBrowser()
 	defer b.Close()
 
@@ -386,13 +481,7 @@ func (s *XiaohongshuService) ListFeeds(ctx context.Context) (*FeedsListResponse,
 		logrus.Errorf("获取 Feeds 列表失败: %v", err)
 		return nil, err
 	}
-
-	response := &FeedsListResponse{
-		Feeds: feeds,
-		Count: len(feeds),
-	}
-
-	return response, nil
+	return feeds, nil
 }
 
 func (s *XiaohongshuService) SearchFeeds(ctx context.Context, keyword string, filters ...xiaohongshu.FilterOption) (*FeedsListResponse, error) {

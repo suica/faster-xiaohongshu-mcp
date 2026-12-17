@@ -10,6 +10,28 @@
 
 MCP for 小红书 / xiaohongshu.com。让你的 AI 助手直接访问小红书数据。
 
+### ⚡ Fork 新增特性：首页亚秒级刷新（Warm Feeds）
+
+本 fork 基于 `xpzouying/xiaohongshu-mcp` 新增了**常驻预热浏览器首页刷新**能力，消除原版 `list_feeds` 每次调用冷启 Chromium + 整页加载导致的 5–8 秒延迟。
+
+#### 功能说明
+- **CLI 开关**：`-warm-feeds`（默认 `true`；设为 `-warm-feeds=false` 可恢复上游每次冷启行为）。若启动时本地已有 `cookies.json`，服务会在后台自动完成一次预热。
+- **支持三种刷新模式**（MCP 工具 `list_feeds` 的可选参数 `mode`，以及 HTTP `GET /api/v1/feeds/list?mode=...`）：
+  - `fast`（启用 `-warm-feeds` 时默认）：在常驻 `/explore` 标签页内屏蔽图片/视频/字体 CDN，直接调用小红书前端原生 Pinia `feedStore.fetchFeeds({ refreshType: 3 })` 复用连接与服务端游标池，实测本机 **~250–670 ms**（后端补候选池时偶发 ~1.2–1.8 s）。
+  - `top`：常驻页内重置游标并执行 `fetchFeeds({ refreshType: 1 })` 顶部全量重排，跳过浏览器冷启动，实测 **~1.2–1.7 s**（主要为小红书服务端 TTFB）。
+  - `cold`：保持上游原行为（每次冷启浏览器整页加载，约 5.5–8 s）。
+- **返回元数据**：`FeedsListResponse` 新增可选字段 `mode` 与 `elapsed_ms`（向后兼容）。
+- **安全与自愈**：
+  - 仅用于只读首页列表，所有写操作（发布、评论、点赞等）仍完全沿用上游 `go-rod` 原生交互。
+  - 检测到登录失效或安全验证跳转时直接返回错误并销毁常驻实例，不盲目重试。
+  - 若前端状态结构变化或常驻页异常，自动降级为 `cold_fallback` 保证可用。
+  - 扫码登录成功、调用 `delete_cookies` 或服务退出时自动重建/关闭常驻浏览器。
+
+#### 主要改动文件
+- `warm_feeds.go` / `warm_feeds_test.go`：常驻防指纹浏览器生命周期管理、CDP 媒体 CDN 拦截、Pinia 刷新与单元测试。
+- `configs/browser.go` / `main.go` / `app_server.go`：新增 `-warm-feeds` 参数、启动后台预热与退出清理。
+- `service.go` / `mcp_server.go` / `mcp_handlers.go` / `handlers_api.go`：接入 `ListFeedsWithMode`、MCP/HTTP `mode` 参数及降级回退逻辑。
+
 ### 🚀 快速开始：选择最适合你的版本
 
 > [!IMPORTANT]
