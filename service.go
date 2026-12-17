@@ -512,24 +512,56 @@ func (s *XiaohongshuService) GetFeedDetail(ctx context.Context, feedID, xsecToke
 
 // GetFeedDetailWithConfig 使用配置获取Feed详情
 func (s *XiaohongshuService) GetFeedDetailWithConfig(ctx context.Context, feedID, xsecToken string, loadAllComments bool, config xiaohongshu.CommentLoadConfig) (*FeedDetailResponse, error) {
+	start := time.Now()
+	if configs.WarmFeeds() {
+		if s.warmFeeds == nil {
+			s.warmFeeds = newWarmFeedsRunner()
+		}
+		result, warmErr := s.warmFeeds.FetchDetail(ctx, feedID, xsecToken, loadAllComments, config)
+		if warmErr == nil {
+			return &FeedDetailResponse{
+				FeedID:    feedID,
+				Data:      result,
+				Mode:      feedModeFast,
+				ElapsedMs: time.Since(start).Milliseconds(),
+			}, nil
+		}
+		if errors.Is(warmErr, errWarmFeedRiskOrAuth) {
+			return nil, warmErr
+		}
+		logrus.Warnf("常驻笔记详情(%s)失败，自动降级为冷启动模式: %v", feedID, warmErr)
+		result, coldErr := s.getFeedDetailCold(ctx, feedID, xsecToken, loadAllComments, config)
+		if coldErr != nil {
+			return nil, coldErr
+		}
+		return &FeedDetailResponse{
+			FeedID:    feedID,
+			Data:      result,
+			Mode:      "cold_fallback",
+			ElapsedMs: time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	result, err := s.getFeedDetailCold(ctx, feedID, xsecToken, loadAllComments, config)
+	if err != nil {
+		return nil, err
+	}
+	return &FeedDetailResponse{
+		FeedID:    feedID,
+		Data:      result,
+		Mode:      feedModeCold,
+		ElapsedMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (s *XiaohongshuService) getFeedDetailCold(ctx context.Context, feedID, xsecToken string, loadAllComments bool, config xiaohongshu.CommentLoadConfig) (*xiaohongshu.FeedDetailResponse, error) {
 	b := newBrowser()
 	defer b.Close()
 
 	page := b.NewPage()
 
 	action := xiaohongshu.NewFeedDetailAction(page)
-
-	result, err := action.GetFeedDetailWithConfig(ctx, feedID, xsecToken, loadAllComments, config)
-	if err != nil {
-		return nil, err
-	}
-
-	response := &FeedDetailResponse{
-		FeedID: feedID,
-		Data:   result,
-	}
-
-	return response, nil
+	return action.GetFeedDetailWithConfig(ctx, feedID, xsecToken, loadAllComments, config)
 }
 
 // UserProfile 获取用户信息

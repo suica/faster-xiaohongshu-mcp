@@ -61,8 +61,10 @@ type SearchFeedsRequest struct {
 
 // FeedDetailResponse Feed详情响应
 type FeedDetailResponse struct {
-	FeedID string `json:"feed_id"`
-	Data   any    `json:"data"`
+	FeedID    string `json:"feed_id"`
+	Data      any    `json:"data"`
+	Mode      string `json:"mode,omitempty"`
+	ElapsedMs int64  `json:"elapsed_ms,omitempty"`
 }
 
 // PostCommentRequest 发表评论请求

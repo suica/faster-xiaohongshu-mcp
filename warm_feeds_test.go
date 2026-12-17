@@ -62,6 +62,44 @@ func TestParseWarmFeedsPayload(t *testing.T) {
 	require.False(t, errors.Is(err, errWarmFeedRiskOrAuth))
 }
 
+func TestParseWarmDetailPayload(t *testing.T) {
+	raw := `{
+		"ok": true,
+		"url": "https://www.xiaohongshu.com/explore",
+		"note": {
+			"noteId": "n123",
+			"xsecToken": "tok1",
+			"title": "测试标题",
+			"desc": "正文内容",
+			"type": "normal",
+			"time": 1765900000000,
+			"ipLocation": "北京"
+		},
+		"comments": {
+			"list": [
+				{"id": "c1", "noteId": "n123", "content": "好帖", "likeCount": "3"}
+			],
+			"cursor": "cur1",
+			"hasMore": true
+		}
+	}`
+	detail, err := parseWarmDetailPayload(raw, "n123")
+	require.NoError(t, err)
+	require.Equal(t, "n123", detail.Note.NoteID)
+	require.Equal(t, "测试标题", detail.Note.Title)
+	require.Equal(t, "正文内容", detail.Note.Desc)
+	require.Len(t, detail.Comments.List, 1)
+	require.Equal(t, "好帖", detail.Comments.List[0].Content)
+	require.True(t, detail.Comments.HasMore)
+
+	_, err = parseWarmDetailPayload(`{"ok":false,"error":"RISK_OR_AUTH","url":"https://www.xiaohongshu.com/website-login/captcha"}`, "n123")
+	require.True(t, errors.Is(err, errWarmFeedRiskOrAuth))
+
+	_, err = parseWarmDetailPayload(`{"ok":true,"url":"https://www.xiaohongshu.com/explore","note":{},"comments":{"list":[]}}`, "n123")
+	require.Error(t, err)
+	require.False(t, errors.Is(err, errWarmFeedRiskOrAuth))
+}
+
 func TestListFeedsSchema(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	ctx := context.Background()

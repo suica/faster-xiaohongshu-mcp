@@ -10,35 +10,40 @@
 
 MCP for 小红书 / xiaohongshu.com。本仓库（`suica/faster-xiaohongshu-mcp`）是 `xpzouying/xiaohongshu-mcp` 的性能优化 fork，重点解决首页刷新延迟问题。
 
-### ⚡ 新增特性：首页亚秒级刷新（Warm Feeds）
+### ⚡ 新增特性：常驻预热浏览器（首页 + 笔记详情亚秒级加速）
 
-新增**常驻预热浏览器首页刷新**能力，消除原版 `list_feeds` 每次调用冷启 Chromium + 整页加载导致的 5–8 秒延迟。
+新增**常驻预热浏览器**能力（单一防指纹 Chromium `/explore` 标签页，屏蔽图片/视频/字体 CDN），同时加速 `list_feeds`（首页）与 `get_feed_detail`（笔记详情与评论），消除每次冷启 Chromium 与整页加载的 5–9 秒开销。
 
 #### 实测提速对比（macOS arm64，同账号同国内网络）
 | 路径 | 单次本机耗时 | 相对原版提速 | 说明 |
 | --- | --- | --- | --- |
-| 原版冷启动（`mode=cold`） | 5.5–6.2 s（偶发 7–8 s） | 1× | 每次新启 Chromium + 整页渲染 |
-| `mode=fast`（常规游标命中，约 75%） | **230–430 ms** | **~14–24×**（耗时降 93–96%） | 复用常驻页与后端游标池，客户端开销 ~30 ms |
-| `mode=fast`（后端补候选池周期） | 1.3–1.8 s | **~3.2–4.2×** | 每 3–4 次触发一次小红书服务端补池 |
-| `mode=top`（顶部全量重排） | 1.5–1.8 s | **~3.3–3.7×** | 跳过冷启，几乎全为小红书服务端 TTFB |
+| `list_feeds` 原版冷启动（`mode=cold`） | 5.5–6.2 s（偶发 7–8 s） | 1× | 每次新启 Chromium + 整页渲染 |
+| `list_feeds` `mode=fast`（常规游标命中，约 75%） | **230–430 ms** | **~14–24×**（耗时降 93–96%） | 复用常驻页与后端游标池，客户端开销 ~30 ms |
+| `list_feeds` `mode=fast`（后端补候选池周期） | 1.3–1.8 s | **~3.2–4.2×** | 每 3–4 次触发一次小红书服务端补池 |
+| `list_feeds` `mode=top`（顶部全量重排） | 1.5–1.8 s | **~3.3–3.7×** | 跳过冷启，几乎全为小红书服务端 TTFB |
+| `get_feed_detail` 原版冷启动 | 7.3–8.6 s | 1× | 冷启浏览器 + 整页渲染 + 2.5 s 可访问性等待 |
+| `get_feed_detail` 常驻预热（正文+首屏评论） | **190–250 ms** | **~32–35×**（耗时降 ~97%） | 复用常驻页并行调用原生 `fetchNote` + `fetchComments` |
+| `get_feed_detail` 常驻翻页（`load_all_comments`，30 条） | **380–620 ms** | **数十倍** | 原生游标翻页（支持 `fetchSubComments`），免 DOM 滚动 |
 
 #### 功能说明
 - **CLI 开关**：`-warm-feeds`（默认 `true`；设为 `-warm-feeds=false` 可恢复上游每次冷启行为）。若启动时本地已有 `cookies.json`，服务会在后台自动完成一次预热。
-- **支持三种刷新模式**（MCP 工具 `list_feeds` 的可选参数 `mode`，以及 HTTP `GET /api/v1/feeds/list?mode=...`）：
-  - `fast`（启用 `-warm-feeds` 时默认）：在常驻 `/explore` 标签页内屏蔽图片/视频/字体 CDN，直接调用小红书前端原生 Pinia `feedStore.fetchFeeds({ refreshType: 3 })` 复用连接与服务端游标池，实测本机 **~250–670 ms**（后端补候选池时偶发 ~1.2–1.8 s）。
-  - `top`：常驻页内重置游标并执行 `fetchFeeds({ refreshType: 1 })` 顶部全量重排，跳过浏览器冷启动，实测 **~1.2–1.7 s**（主要为小红书服务端 TTFB）。
-  - `cold`：保持上游原行为（每次冷启浏览器整页加载，约 5.5–8 s）。
-- **返回元数据**：`FeedsListResponse` 新增可选字段 `mode` 与 `elapsed_ms`（向后兼容）。
+- **首页三种刷新模式**（MCP 工具 `list_feeds` 的可选参数 `mode`，以及 HTTP `GET /api/v1/feeds/list?mode=...`）：
+  - `fast`（启用 `-warm-feeds` 时默认）：在常驻 `/explore` 标签页内调用小红书前端原生 Pinia `feedStore.fetchFeeds({ refreshType: 3 })` 复用连接与服务端游标池。
+  - `top`：常驻页内重置游标并执行 `fetchFeeds({ refreshType: 1 })` 顶部全量重排。
+  - `cold`：保持上游原行为（每次冷启浏览器整页加载）。
+- **笔记详情与评论加速**（MCP `get_feed_detail`、HTTP `POST /api/v1/feeds/detail` 自动生效）：
+  - 启用 `-warm-feeds` 时复用同一个常驻 `/explore` 标签页（零额外浏览器进程与内存开销），并行调用原生 Pinia `noteRequest.fetchNote` 与 `fetchComments` 拉取正文、图集/视频流与评论；`load_all_comments=true` 时按 `max_comment_items` / `click_more_replies` / `max_replies_threshold` 直接走游标翻页与子评论拉取。
+- **返回元数据**：`FeedsListResponse` 与 `FeedDetailResponse` 新增可选字段 `mode` 与 `elapsed_ms`（向后兼容）。
 - **安全与自愈**：
-  - 仅用于只读首页列表，所有写操作（发布、评论、点赞等）仍完全沿用上游 `go-rod` 原生交互。
+  - 仅用于只读首页与笔记详情，所有写操作（发布、评论、点赞等）仍完全沿用上游 `go-rod` 原生交互。
   - 检测到登录失效或安全验证跳转时直接返回错误并销毁常驻实例，不盲目重试。
-  - 若前端状态结构变化或常驻页异常，自动降级为 `cold_fallback` 保证可用。
+  - 若笔记不可访问或常驻页异常，自动降级为 `cold_fallback` 保证可用并返回原版错误提示。
   - 扫码登录成功、调用 `delete_cookies` 或服务退出时自动重建/关闭常驻浏览器。
 
 #### 主要改动文件
-- `warm_feeds.go` / `warm_feeds_test.go`：常驻防指纹浏览器生命周期管理、CDP 媒体 CDN 拦截、Pinia 刷新与单元测试。
-- `configs/browser.go` / `main.go` / `app_server.go`：新增 `-warm-feeds` 参数、启动后台预热与退出清理。
-- `service.go` / `mcp_server.go` / `mcp_handlers.go` / `handlers_api.go`：接入 `ListFeedsWithMode`、MCP/HTTP `mode` 参数及降级回退逻辑。
+- `warm_feeds.go` / `warm_feeds_test.go`：常驻防指纹浏览器生命周期管理、CDP 媒体 CDN 拦截、Pinia 首页刷新与笔记详情/评论拉取及单元测试。
+- `configs/browser.go` / `main.go` / `app_server.go` / `types.go`：新增 `-warm-feeds` 参数、启动后台预热、退出清理与观测字段。
+- `service.go` / `mcp_server.go` / `mcp_handlers.go` / `handlers_api.go`：接入 `ListFeedsWithMode`、常驻 `GetFeedDetailWithConfig`、MCP/HTTP `mode` 参数及降级回退逻辑。
 
 ### 🚀 快速开始：选择最适合你的版本
 

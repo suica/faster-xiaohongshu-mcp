@@ -257,3 +257,185 @@ func (w *warmFeedsRunner) Fetch(ctx context.Context, mode string) (feeds []xiaoh
 	}
 	return parsed, nil
 }
+
+type warmDetailEvalPayload struct {
+	OK       bool                    `json:"ok"`
+	Error    string                  `json:"error"`
+	URL      string                  `json:"url"`
+	Note     xiaohongshu.FeedDetail  `json:"note"`
+	Comments xiaohongshu.CommentList `json:"comments"`
+}
+
+func parseWarmDetailPayload(raw string, expectedFeedID string) (*xiaohongshu.FeedDetailResponse, error) {
+	var payload warmDetailEvalPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return nil, fmt.Errorf("解析常驻笔记详情返回失败: %w", err)
+	}
+	if payload.Error == "RISK_OR_AUTH" {
+		return nil, fmt.Errorf("%w (url=%s)", errWarmFeedRiskOrAuth, payload.URL)
+	}
+	if payload.Error != "" {
+		return nil, fmt.Errorf("常驻笔记详情执行失败: %s (url=%s)", payload.Error, payload.URL)
+	}
+	if payload.Note.Type == "" {
+		return nil, fmt.Errorf("常驻笔记详情返回为空 (feed_id=%s)", expectedFeedID)
+	}
+	if payload.Note.NoteID == "" {
+		payload.Note.NoteID = expectedFeedID
+	}
+	if payload.Comments.List == nil {
+		payload.Comments.List = []xiaohongshu.Comment{}
+	}
+	return &xiaohongshu.FeedDetailResponse{
+		Note:     payload.Note,
+		Comments: payload.Comments,
+	}, nil
+}
+
+// FetchDetail 在常驻 /explore 页面内通过小红书原生 Pinia noteRequest.fetchNote / fetchComments
+// 并行拉取笔记详情与评论，复用已预热的 HTTP/2 连接，避免每次打开详情页冷启动浏览器。
+func (w *warmFeedsRunner) FetchDetail(ctx context.Context, feedID, xsecToken string, loadAllComments bool, config xiaohongshu.CommentLoadConfig) (detail *xiaohongshu.FeedDetailResponse, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if err := w.ensureReadyLocked(ctx); err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			w.closeLocked()
+			err = fmt.Errorf("常驻笔记详情异常: %v", r)
+		}
+	}()
+
+	maxComments := config.MaxCommentItems
+	if maxComments <= 0 {
+		maxComments = 20
+	}
+	maxRepliesThreshold := config.MaxRepliesThreshold
+	if maxRepliesThreshold <= 0 {
+		maxRepliesThreshold = 10
+	}
+
+	timeout := 25 * time.Second
+	if loadAllComments {
+		timeout = 90 * time.Second
+	}
+	pp := w.page.Context(ctx).Timeout(timeout)
+	res, evalErr := pp.Eval(`async (feedID, xsecToken, loadAll, maxComments, clickMoreReplies, maxRepliesThreshold) => {
+		const isRiskOrAuth = (u) => u.includes("captcha") || u.includes("website-login") || u.includes("/login");
+		const url = location.href || "";
+		if (isRiskOrAuth(url)) {
+			return JSON.stringify({ ok: false, error: "RISK_OR_AUTH", url });
+		}
+		const pinia = document.querySelector("#app")?.__vue_app__?.config?.globalProperties?.$pinia?._s;
+		const ns = pinia?.get("note");
+		const nr = ns?.noteRequest;
+		if (!ns || !nr || typeof nr.fetchNote !== "function" || typeof nr.fetchComments !== "function") {
+			return JSON.stringify({ ok: false, error: "NO_NOTE_STORE", url });
+		}
+
+		try {
+			const existing = ns.getNoteDetailByNoteId(feedID);
+			const seedNote = (existing && existing.note && existing.note.type)
+				? Object.assign({}, existing.note, { noteId: feedID, xsecToken: xsecToken })
+				: { noteId: feedID, xsecToken: xsecToken };
+			ns.updateNoteByNoteId(feedID, {
+				note: seedNote,
+				comments: { list: [], cursor: "", hasMore: true, loading: false },
+			});
+
+			await Promise.all([
+				nr.fetchNote(feedID, undefined, true, { xsecToken: xsecToken, xsecSource: "pc_feed" }),
+				nr.fetchComments(feedID, "", true),
+			]);
+
+			const postUrl = location.href || "";
+			if (isRiskOrAuth(postUrl)) {
+				return JSON.stringify({ ok: false, error: "RISK_OR_AUTH", url: postUrl });
+			}
+
+			let entry = ns.getNoteDetailByNoteId(feedID);
+			if (!entry || !entry.note || !entry.note.type) {
+				return JSON.stringify({ ok: false, error: "NOTE_EMPTY", url: postUrl });
+			}
+
+			if (loadAll) {
+				let pages = 1;
+				while (pages < 50) {
+					const cur = ns.getNoteDetailByNoteId(feedID)?.comments;
+					if (!cur || !cur.hasMore || (cur.list?.length || 0) >= maxComments) {
+						break;
+					}
+					const prevLen = cur.list?.length || 0;
+					await nr.fetchComments(feedID, "", false);
+					const afterLen = ns.getNoteDetailByNoteId(feedID)?.comments?.list?.length || 0;
+					if (afterLen <= prevLen) {
+						break;
+					}
+					pages++;
+				}
+
+				if (clickMoreReplies && typeof nr.fetchSubComments === "function") {
+					const list = ns.getNoteDetailByNoteId(feedID)?.comments?.list || [];
+					const limit = Math.min(list.length, maxComments);
+					for (let i = 0; i < limit; i++) {
+						const c = list[i];
+						const subCount = Number(c?.subCommentCount || 0);
+						if (!c || !c.hasMore || (maxRepliesThreshold > 0 && subCount > maxRepliesThreshold)) {
+							continue;
+						}
+						let subPages = 0;
+						while (c.hasMore && subPages < 20) {
+							const prevSub = c.subComments?.length || 0;
+							await nr.fetchSubComments(c, feedID);
+							if ((c.subComments?.length || 0) <= prevSub) {
+								break;
+							}
+							subPages++;
+						}
+					}
+				}
+			}
+
+			entry = ns.getNoteDetailByNoteId(feedID);
+			const note = entry?.note ? Object.assign({}, entry.note, {
+				noteId: entry.note.noteId || feedID,
+				xsecToken: entry.note.xsecToken || xsecToken,
+			}) : null;
+			const rawComments = entry?.comments || {};
+			const comments = {
+				list: Array.isArray(rawComments.list) ? rawComments.list : [],
+				cursor: rawComments.cursor || "",
+				hasMore: !!rawComments.hasMore,
+			};
+			return JSON.stringify({ ok: true, url: location.href || "", note, comments });
+		} finally {
+			// 保留最近最多 32 条笔记的 noteDetailMap（配合前端 wrappedFetchNote 的 1s 去重缓存），避免内存无限增长
+			try {
+				const keys = Object.keys(ns.noteDetailMap || {});
+				if (keys.length > 32) {
+					for (const k of keys) {
+						if (k !== feedID) {
+							ns.deleteNoteDetailByNoteId(k);
+							if (Object.keys(ns.noteDetailMap || {}).length <= 32) break;
+						}
+					}
+				}
+			} catch {}
+		}
+	}`, feedID, xsecToken, loadAllComments, maxComments, config.ClickMoreReplies, maxRepliesThreshold)
+	if evalErr != nil {
+		w.closeLocked()
+		return nil, fmt.Errorf("常驻页面执行 fetchNote 失败: %w", evalErr)
+	}
+
+	parsed, parseErr := parseWarmDetailPayload(res.Value.String(), feedID)
+	if parseErr != nil {
+		// fetchNote 失败时小红书前端会在 400ms 后触发 router.back()，直接销毁常驻页避免脏状态
+		w.closeLocked()
+		return nil, parseErr
+	}
+	return parsed, nil
+}
