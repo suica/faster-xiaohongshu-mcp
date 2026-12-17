@@ -9,6 +9,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
 func TestResolveFeedMode(t *testing.T) {
@@ -135,4 +136,36 @@ func TestListFeedsSchema(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(raw), &input))
 		require.NoError(t, resolved.Validate(input))
 	}
+}
+
+func TestBuildWarmSearchParams(t *testing.T) {
+	def, err := buildWarmSearchParams(nil)
+	require.NoError(t, err)
+	require.Equal(t, "general", def.Sort)
+	require.Equal(t, 0, def.NoteType)
+	require.Len(t, def.Filters, 5)
+	require.Equal(t, warmSearchFilterParam{Type: "sort_type", Tags: []string{"general"}}, def.Filters[0])
+	require.Equal(t, warmSearchFilterParam{Type: "filter_note_type", Tags: []string{"不限"}}, def.Filters[1])
+
+	merged, err := buildWarmSearchParams([]xiaohongshu.FilterOption{
+		{SortBy: "最多点赞", NoteType: "视频", PublishTime: "一周内"},
+		{SortBy: "最新", NoteType: "图文", PublishTime: "一天内", SearchScope: "未看过", Location: "同城"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "time_descending", merged.Sort)
+	require.Equal(t, 2, merged.NoteType)
+	require.Equal(t, []warmSearchFilterParam{
+		{Type: "sort_type", Tags: []string{"time_descending"}},
+		{Type: "filter_note_type", Tags: []string{"普通笔记"}},
+		{Type: "filter_note_time", Tags: []string{"一天内"}},
+		{Type: "filter_note_range", Tags: []string{"未看过"}},
+		{Type: "filter_pos_distance", Tags: []string{"同城"}},
+	}, merged.Filters)
+
+	_, err = buildWarmSearchParams([]xiaohongshu.FilterOption{{SortBy: "按热度"}})
+	require.Error(t, err)
+	_, err = buildWarmSearchParams([]xiaohongshu.FilterOption{{NoteType: "直播"}})
+	require.Error(t, err)
+	_, err = buildWarmSearchParams([]xiaohongshu.FilterOption{{PublishTime: "三年内"}})
+	require.Error(t, err)
 }

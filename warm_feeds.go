@@ -439,3 +439,172 @@ func (w *warmFeedsRunner) FetchDetail(ctx context.Context, feedID, xsecToken str
 	}
 	return parsed, nil
 }
+
+type warmSearchFilterParam struct {
+	Type string   `json:"type"`
+	Tags []string `json:"tags"`
+}
+
+type warmSearchParams struct {
+	Sort     string                  `json:"sort"`
+	NoteType int                     `json:"noteType"`
+	Filters  []warmSearchFilterParam `json:"filters"`
+}
+
+var (
+	warmSearchSortMap = map[string]string{
+		"":     "general",
+		"综合":   "general",
+		"最新":   "time_descending",
+		"最多点赞": "popularity_descending",
+		"最多评论": "comment_descending",
+		"最多收藏": "collect_descending",
+	}
+	warmSearchNoteTypeTagMap = map[string]string{
+		"":   "不限",
+		"不限": "不限",
+		"视频": "视频笔记",
+		"图文": "普通笔记",
+	}
+	warmSearchNoteTypeIntMap = map[string]int{
+		"":   0,
+		"不限": 0,
+		"视频": 1,
+		"图文": 2,
+	}
+	warmSearchPublishTimeAllowed = map[string]bool{"": true, "不限": true, "一天内": true, "一周内": true, "半年内": true}
+	warmSearchScopeAllowed       = map[string]bool{"": true, "不限": true, "已看过": true, "未看过": true, "已关注": true}
+	warmSearchLocationAllowed    = map[string]bool{"": true, "不限": true, "同城": true, "附近": true}
+)
+
+// buildWarmSearchParams 校验并将 FilterOption 转换为小红书原生 searchContext 参数。
+// 多个 FilterOption 合并时同一组以最后一个非空值为准，与上游 collectFilters 语义一致。
+func buildWarmSearchParams(filters []xiaohongshu.FilterOption) (warmSearchParams, error) {
+	var merged xiaohongshu.FilterOption
+	for _, f := range filters {
+		if f.SortBy != "" {
+			if _, ok := warmSearchSortMap[f.SortBy]; !ok {
+				return warmSearchParams{}, fmt.Errorf("排序依据 不支持 %q，可选：综合、最新、最多点赞、最多评论、最多收藏", f.SortBy)
+			}
+			merged.SortBy = f.SortBy
+		}
+		if f.NoteType != "" {
+			if _, ok := warmSearchNoteTypeTagMap[f.NoteType]; !ok {
+				return warmSearchParams{}, fmt.Errorf("笔记类型 不支持 %q，可选：不限、视频、图文", f.NoteType)
+			}
+			merged.NoteType = f.NoteType
+		}
+		if f.PublishTime != "" {
+			if !warmSearchPublishTimeAllowed[f.PublishTime] {
+				return warmSearchParams{}, fmt.Errorf("发布时间 不支持 %q，可选：不限、一天内、一周内、半年内", f.PublishTime)
+			}
+			merged.PublishTime = f.PublishTime
+		}
+		if f.SearchScope != "" {
+			if !warmSearchScopeAllowed[f.SearchScope] {
+				return warmSearchParams{}, fmt.Errorf("搜索范围 不支持 %q，可选：不限、已看过、未看过、已关注", f.SearchScope)
+			}
+			merged.SearchScope = f.SearchScope
+		}
+		if f.Location != "" {
+			if !warmSearchLocationAllowed[f.Location] {
+				return warmSearchParams{}, fmt.Errorf("位置距离 不支持 %q，可选：不限、同城、附近", f.Location)
+			}
+			merged.Location = f.Location
+		}
+	}
+
+	sortID := warmSearchSortMap[merged.SortBy]
+	noteTypeTag := warmSearchNoteTypeTagMap[merged.NoteType]
+	noteTypeInt := warmSearchNoteTypeIntMap[merged.NoteType]
+	publishTime := merged.PublishTime
+	if publishTime == "" {
+		publishTime = "不限"
+	}
+	scope := merged.SearchScope
+	if scope == "" {
+		scope = "不限"
+	}
+	location := merged.Location
+	if location == "" {
+		location = "不限"
+	}
+
+	return warmSearchParams{
+		Sort:     sortID,
+		NoteType: noteTypeInt,
+		Filters: []warmSearchFilterParam{
+			{Type: "sort_type", Tags: []string{sortID}},
+			{Type: "filter_note_type", Tags: []string{noteTypeTag}},
+			{Type: "filter_note_time", Tags: []string{publishTime}},
+			{Type: "filter_note_range", Tags: []string{scope}},
+			{Type: "filter_pos_distance", Tags: []string{location}},
+		},
+	}, nil
+}
+
+// Search 在常驻 /explore 页面内通过小红书原生 Pinia searchStore.searchNotes() 执行搜索，
+// 跳过冷启浏览器与筛选面板模拟点击。
+func (w *warmFeedsRunner) Search(ctx context.Context, keyword string, params warmSearchParams) (feeds []xiaohongshu.Feed, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if err := w.ensureReadyLocked(ctx); err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			w.closeLocked()
+			err = fmt.Errorf("常驻搜索异常: %v", r)
+		}
+	}()
+
+	filtersJSON, err := json.Marshal(params.Filters)
+	if err != nil {
+		return nil, fmt.Errorf("序列化搜索筛选参数失败: %w", err)
+	}
+
+	pp := w.page.Context(ctx).Timeout(25 * time.Second)
+	res, evalErr := pp.Eval(`async (keyword, sortID, noteType, filtersJSON) => {
+		const isRiskOrAuth = (u) => u.includes("captcha") || u.includes("website-login") || u.includes("/login");
+		const url = location.href || "";
+		if (isRiskOrAuth(url)) {
+			return JSON.stringify({ ok: false, error: "RISK_OR_AUTH", url });
+		}
+		const ss = document.querySelector("#app")?.__vue_app__?.config?.globalProperties?.$pinia?._s?.get("search");
+		if (!ss || typeof ss.searchNotes !== "function" || typeof ss.setRootSearchId !== "function" || !ss.searchContext) {
+			return JSON.stringify({ ok: false, error: "NO_SEARCH_STORE", url });
+		}
+		if (typeof ss.resetSearchNoteStore === "function") ss.resetSearchNoteStore();
+		if (typeof ss.resetSearchFilter === "function") ss.resetSearchFilter();
+		ss.searchContext.keyword = keyword;
+		ss.searchContext.page = 1;
+		ss.searchContext.pageSize = 20;
+		ss.searchContext.sort = sortID;
+		ss.searchContext.noteType = noteType;
+		ss.searchContext.filters = JSON.parse(filtersJSON);
+		const sid = ss.setRootSearchId();
+		ss.searchContext.searchId = sid;
+		const raw = await ss.searchNotes(sid);
+		const postUrl = location.href || "";
+		if (isRiskOrAuth(postUrl)) {
+			return JSON.stringify({ ok: false, error: "RISK_OR_AUTH", url: postUrl });
+		}
+		if (!raw || !Array.isArray(raw.items)) {
+			return JSON.stringify({ ok: false, error: "SEARCH_EMPTY", url: postUrl });
+		}
+		return JSON.stringify({ ok: true, url: postUrl, feeds: raw.items });
+	}`, keyword, params.Sort, params.NoteType, string(filtersJSON))
+	if evalErr != nil {
+		w.closeLocked()
+		return nil, fmt.Errorf("常驻页面执行 searchNotes 失败: %w", evalErr)
+	}
+
+	parsed, parseErr := parseWarmFeedsPayload(res.Value.String())
+	if parseErr != nil {
+		w.closeLocked()
+		return nil, parseErr
+	}
+	return parsed, nil
+}

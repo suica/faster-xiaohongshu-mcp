@@ -10,9 +10,9 @@
 
 MCP for 小红书 / xiaohongshu.com。本仓库（`suica/faster-xiaohongshu-mcp`）是 `xpzouying/xiaohongshu-mcp` 的性能优化 fork，重点解决首页刷新延迟问题。
 
-### ⚡ 新增特性：常驻预热浏览器（首页 + 笔记详情亚秒级加速）
+### ⚡ 新增特性：常驻预热浏览器（首页 + 笔记详情 + 搜索亚秒级加速）
 
-新增**常驻预热浏览器**能力（单一防指纹 Chromium `/explore` 标签页，屏蔽图片/视频/字体 CDN），同时加速 `list_feeds`（首页）与 `get_feed_detail`（笔记详情与评论），消除每次冷启 Chromium 与整页加载的 5–9 秒开销。
+新增**常驻预热浏览器**能力（单一防指纹 Chromium `/explore` 标签页，屏蔽图片/视频/字体 CDN），同时加速 `list_feeds`（首页）、`get_feed_detail`（笔记详情与评论）与 `search_feeds`（关键词搜索与筛选），消除每次冷启 Chromium、整页加载和模拟点筛选面板的 5–10 秒开销。
 
 #### 实测提速对比（macOS arm64，同账号同国内网络）
 | 路径 | 单次本机耗时 | 相对原版提速 | 说明 |
@@ -24,6 +24,8 @@ MCP for 小红书 / xiaohongshu.com。本仓库（`suica/faster-xiaohongshu-mcp`
 | `get_feed_detail` 原版冷启动 | 7.3–8.6 s | 1× | 冷启浏览器 + 整页渲染 + 2.5 s 可访问性等待 |
 | `get_feed_detail` 常驻预热（正文+首屏评论） | **190–250 ms** | **~32–35×**（耗时降 ~97%） | 复用常驻页并行调用原生 `fetchNote` + `fetchComments` |
 | `get_feed_detail` 常驻翻页（`load_all_comments`，30 条） | **380–620 ms** | **数十倍** | 原生游标翻页（支持 `fetchSubComments`），免 DOM 滚动 |
+| `search_feeds` 原版冷启动（含筛选） | 7.2–7.8 s | 1× | 冷启浏览器 + 导航搜索页 + 悬停点击筛选面板 |
+| `search_feeds` 常驻预热（全 5 组筛选直传） | **440–830 ms** | **~9–16×**（耗时降 ~91%） | 复用常驻页直接调用原生 `searchStore.searchNotes()` |
 
 #### 功能说明
 - **CLI 开关**：`-warm-feeds`（默认 `true`；设为 `-warm-feeds=false` 可恢复上游每次冷启行为）。若启动时本地已有 `cookies.json`，服务会在后台自动完成一次预热。
@@ -33,17 +35,19 @@ MCP for 小红书 / xiaohongshu.com。本仓库（`suica/faster-xiaohongshu-mcp`
   - `cold`：保持上游原行为（每次冷启浏览器整页加载）。
 - **笔记详情与评论加速**（MCP `get_feed_detail`、HTTP `POST /api/v1/feeds/detail` 自动生效）：
   - 启用 `-warm-feeds` 时复用同一个常驻 `/explore` 标签页（零额外浏览器进程与内存开销），并行调用原生 Pinia `noteRequest.fetchNote` 与 `fetchComments` 拉取正文、图集/视频流与评论；`load_all_comments=true` 时按 `max_comment_items` / `click_more_replies` / `max_replies_threshold` 直接走游标翻页与子评论拉取。
+- **搜索与筛选加速**（MCP `search_feeds`、HTTP `POST /api/v1/feeds/search` 自动生效）：
+  - 启用 `-warm-feeds` 时复用同一个常驻标签页，直接将 `sort_by`、`note_type`、`publish_time`、`search_scope`、`location` 5 组筛选条件写入 `searchStore.searchContext` 并调用原生 `searchNotes()`，跳过冷启与筛选面板模拟点击。
 - **返回元数据**：`FeedsListResponse` 与 `FeedDetailResponse` 新增可选字段 `mode` 与 `elapsed_ms`（向后兼容）。
 - **安全与自愈**：
-  - 仅用于只读首页与笔记详情，所有写操作（发布、评论、点赞等）仍完全沿用上游 `go-rod` 原生交互。
+  - 仅用于只读查询（首页、笔记详情、搜索），所有写操作（发布、评论、点赞等）仍完全沿用上游 `go-rod` 原生交互。
   - 检测到登录失效或安全验证跳转时直接返回错误并销毁常驻实例，不盲目重试。
   - 若笔记不可访问或常驻页异常，自动降级为 `cold_fallback` 保证可用并返回原版错误提示。
   - 扫码登录成功、调用 `delete_cookies` 或服务退出时自动重建/关闭常驻浏览器。
 
 #### 主要改动文件
-- `warm_feeds.go` / `warm_feeds_test.go`：常驻防指纹浏览器生命周期管理、CDP 媒体 CDN 拦截、Pinia 首页刷新与笔记详情/评论拉取及单元测试。
+- `warm_feeds.go` / `warm_feeds_test.go`：常驻防指纹浏览器生命周期管理、CDP 媒体 CDN 拦截、Pinia 首页/详情/搜索调用与单元测试。
 - `configs/browser.go` / `main.go` / `app_server.go` / `types.go`：新增 `-warm-feeds` 参数、启动后台预热、退出清理与观测字段。
-- `service.go` / `mcp_server.go` / `mcp_handlers.go` / `handlers_api.go`：接入 `ListFeedsWithMode`、常驻 `GetFeedDetailWithConfig`、MCP/HTTP `mode` 参数及降级回退逻辑。
+- `service.go` / `mcp_server.go` / `mcp_handlers.go` / `handlers_api.go`：接入常驻 `ListFeedsWithMode`、`GetFeedDetailWithConfig`、`SearchFeeds` 及降级回退逻辑。
 
 ### 🚀 快速开始：选择最适合你的版本
 

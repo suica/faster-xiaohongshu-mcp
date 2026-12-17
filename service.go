@@ -485,24 +485,61 @@ func (s *XiaohongshuService) listFeedsCold(ctx context.Context) ([]xiaohongshu.F
 }
 
 func (s *XiaohongshuService) SearchFeeds(ctx context.Context, keyword string, filters ...xiaohongshu.FilterOption) (*FeedsListResponse, error) {
+	params, err := buildWarmSearchParams(filters)
+	if err != nil {
+		return nil, err
+	}
+
+	start := time.Now()
+	if configs.WarmFeeds() {
+		if s.warmFeeds == nil {
+			s.warmFeeds = newWarmFeedsRunner()
+		}
+		feeds, warmErr := s.warmFeeds.Search(ctx, keyword, params)
+		if warmErr == nil {
+			return &FeedsListResponse{
+				Feeds:     feeds,
+				Count:     len(feeds),
+				Mode:      feedModeFast,
+				ElapsedMs: time.Since(start).Milliseconds(),
+			}, nil
+		}
+		if errors.Is(warmErr, errWarmFeedRiskOrAuth) {
+			return nil, warmErr
+		}
+		logrus.Warnf("常驻搜索(%q)失败，自动降级为冷启动模式: %v", keyword, warmErr)
+		feeds, coldErr := s.searchFeedsCold(ctx, keyword, filters...)
+		if coldErr != nil {
+			return nil, coldErr
+		}
+		return &FeedsListResponse{
+			Feeds:     feeds,
+			Count:     len(feeds),
+			Mode:      "cold_fallback",
+			ElapsedMs: time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	feeds, err := s.searchFeedsCold(ctx, keyword, filters...)
+	if err != nil {
+		return nil, err
+	}
+	return &FeedsListResponse{
+		Feeds:     feeds,
+		Count:     len(feeds),
+		Mode:      feedModeCold,
+		ElapsedMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (s *XiaohongshuService) searchFeedsCold(ctx context.Context, keyword string, filters ...xiaohongshu.FilterOption) ([]xiaohongshu.Feed, error) {
 	b := newBrowser()
 	defer b.Close()
 
 	page := b.NewPage()
 
 	action := xiaohongshu.NewSearchAction(page)
-
-	feeds, err := action.Search(ctx, keyword, filters...)
-	if err != nil {
-		return nil, err
-	}
-
-	response := &FeedsListResponse{
-		Feeds: feeds,
-		Count: len(feeds),
-	}
-
-	return response, nil
+	return action.Search(ctx, keyword, filters...)
 }
 
 // GetFeedDetail 获取Feed详情
